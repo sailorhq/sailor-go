@@ -29,7 +29,10 @@ type realFS struct{}
 
 func (realFS) ReadFile(path string) ([]byte, error) { return os.ReadFile(path) }
 func (realFS) WriteFile(path string, data []byte, perm os.FileMode) error {
-	return os.WriteFile(path, data, perm)
+	if err := os.WriteFile(path, data, perm); err != nil {
+		return err
+	}
+	return os.Chmod(path, perm)
 }
 func (realFS) MkdirAll(path string, perm os.FileMode) error { return os.MkdirAll(path, perm) }
 
