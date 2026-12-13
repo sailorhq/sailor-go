@@ -1,6 +1,6 @@
 # Sailor Consumer Specification
 
-Status: normative. Version 1.0 of the consumer contract for the Sailor v1 backend.
+Status: normative. Version 1.1 of the consumer contract for the Sailor v1 backend.
 
 This document specifies how a Sailor **consumer** (a library embedded in an application) reads configuration and secrets from a Sailor server. It is written so that an implementation in any language can be built from this document alone, and checked against the conformance cases in section 16.
 
@@ -30,7 +30,8 @@ A consumer is a small, boring component. Its job is to keep one or more named va
 | Project | The pair of namespace and app, written `{ns}_{app}` in storage and in tokens. |
 | Resource | A named, versioned blob inside a project. Stored as bytes, optionally encrypted. |
 | Version | A positive integer assigned by the server to each deployment of a resource. |
-| Digest | `sha256:` followed by the lowercase hex SHA-256 of the resource's bytes as served. |
+| Digest | `sha256:` followed by the lowercase hex SHA-256 of the resource's bytes as served (plaintext JSON for server-decrypted encrypted resources). |
+| App token | An opaque, revocable, project-scoped bearer token (`slr_app_...`) sent in `x-token`. |
 | Fetch mode | One of VOLUME, PULL, DEV. Section 7. |
 | Plug | A server-side component that materialises an active version outside Sailor, for example a Kubernetes ConfigMap. Consumers never talk to plugs. |
 | Fallback | A static copy of a resource, published by a plug, used when the server cannot be reached. Section 7.4. |
@@ -48,9 +49,9 @@ A consumer is built from these inputs:
 | `Addr` | string | when built from fields | Scheme, host and optional port. Section 3. |
 | `Namespace` | string | yes | Project namespace. |
 | `App` | string | yes | Project app. |
-| `AccessKey` | string | yes | Instance access key. Used for decryption salt. |
-| `SecretKey` | string | yes | Instance secret key. Used for decryption input. |
-| `Token` | string | no | App token, sent as `x-token`. Needed for reports and for protected projects. |
+| `AccessKey` | string | no (legacy only) | Legacy instance access key used only for client-side decryption (section 6.2). Unused when the server decrypts server-side. |
+| `SecretKey` | string | no (legacy only) | Legacy instance secret key used only for client-side decryption (section 6.2). Unused when the server decrypts server-side. |
+| `Token` | string | no (required on protected servers) | Opaque app token (`slr_app_...`, or user token `slr_usr_...` in DEV), sent as `x-token`. Needed for authenticated fetches and consumer reports. |
 | `Env` | string | no | Environment name. Used only for DEV cache paths and logging. |
 | `URI` | string | no | A `sailor://` URI. Section 3. |
 | `UseLocalConfig` | bool | no, default false | Read connection from `~/.sailor/config`. Section 12. |
@@ -91,17 +92,18 @@ Precedence is decided at construction. Later changes to environment variables MU
 ### 3.1 URI grammar
 
 ```
-sailor://<access_key>:<secret_key>@<host>[:<port>]/<namespace>/<app>[?scheme=<http|https>]
+sailor://[<access_key>:<secret_key>@]<host>[:<port>]/<namespace>/<app>[?scheme=<http|https>]
 ```
 
 - **CONS-URI-1** The scheme of the URI MUST be `sailor`. Any other scheme MUST fail with `INVALID_URI_PREFIX`.
-- **CONS-URI-2** The userinfo MUST contain both an access key and a secret key, separated by the first `:`. Each part MUST be percent-decoded (RFC 3986). A missing access key MUST fail with `MISSING_ACCESS_KEY`. A missing secret key MUST fail with `MISSING_SECRET_KEY`.
+- **CONS-URI-2** Userinfo is OPTIONAL. When no `@` is present in the authority (the Ideal v1 format: `sailor://<host>[:<port>]/<namespace>/<app>[?scheme=https]`), `AccessKey` and `SecretKey` MUST both be empty. When `@` IS present (legacy format), the userinfo MUST contain both an access key and a secret key, separated by the first `:`, and each part MUST be percent-decoded (RFC 3986); an empty access key MUST fail with `MISSING_ACCESS_KEY`, and a missing or empty secret key MUST fail with `MISSING_SECRET_KEY`.
 - **CONS-URI-3** The path, with the leading `/` removed, MUST split on `/` into exactly two non-empty components: namespace, then app. Otherwise the URI MUST fail with `MISSING_PATH_COMPONENTS`.
 - **CONS-URI-4** The query parameter `scheme`, if present, MUST be `http` or `https`. Any other value MUST fail with `INVALID_SCHEME`.
 - **CONS-URI-5** The host (including port) is taken as written, without percent-decoding.
 
-Verified example, from `net/url` in Go:
-`sailor://a%40b:c%3Ad@host.example:7766/ns/app?scheme=https` parses to access key `a@b`, secret key `c:d`, host `host.example:7766`, namespace `ns`, app `app`, scheme `https`.
+Verified examples:
+- Ideal v1 (credential-less): `sailor://host.example:7766/ns/app?scheme=https` parses to empty access/secret keys, host `host.example:7766`, namespace `ns`, app `app`, scheme `https`.
+- Legacy (with userinfo, from `net/url` in Go): `sailor://a%40b:c%3Ad@host.example:7766/ns/app?scheme=https` parses to access key `a@b`, secret key `c:d`, host `host.example:7766`, namespace `ns`, app `app`, scheme `https`.
 
 ### 3.2 Scheme
 
@@ -121,7 +123,7 @@ Verified example, from `net/url` in Go:
 - **CONS-URI-13** When a token is configured and the scheme is `http` and the host is not a loopback address (`localhost`, `127.0.0.0/8`, `::1`), the consumer MUST log `config.insecure_transport` at warn level (section 11).
 - **CONS-URI-14** The consumer MUST NOT refuse to run over `http`. The default is `http` by design, and the warning is the safeguard.
 
-Note for implementers: with an `http` default, the `x-token` header and encrypted-resource ciphertext cross the network in clear text unless the operator asks for `https`. Deployments SHOULD set `?scheme=https` or give an explicit `https://` address for any non-loopback host.
+Note for implementers: with an `http` default, the `x-token` header and server-decrypted plaintext secrets cross the network in clear text unless the operator asks for `https`. Non-loopback deployments SHOULD set `?scheme=https` or give an explicit `https://` address.
 
 ## 4. Resource definitions
 
@@ -173,31 +175,33 @@ All paths are relative to the server base URL: `{scheme}://{host}`.
 `GET /api/v1/resource/{ns}/{app}/{name}`
 
 - **CONS-HTTP-1** The request MUST send `x-token` when a token is configured (CONS-HTTP-9).
+- **CONS-HTTP-18** Every resource `GET` request MUST send the header `X-Sailor-Decrypt: server` to advertise support for server-side decryption.
 - **CONS-HTTP-2** The consumer MAY send `If-None-Match` with the last known version. The server does not implement it (see CONS-HTTP-6), so the consumer MUST NOT depend on a 304.
 - **CONS-HTTP-3** A 200 response body is the resource content, byte for byte. There is no envelope and no required `Content-Type`. Content may be JSON, YAML, TOML or text.
 - **CONS-HTTP-4** A 200 response carries `x-resource-version`, a decimal integer. Its absence MUST be treated as "version unknown", not as an error.
 - **CONS-HTTP-5** The response header `x-resource-encrypted` MUST be used only to log a warning when it disagrees with the declaration (CONS-CRYPT-9).
+- **CONS-HTTP-19** When a 200 response carries `x-resource-decrypted: true` (case-insensitive) for a resource declared `Encrypted`, the body is already plaintext JSON (`map[string]string`) decrypted by the server. The consumer MUST skip local envelope decryption and decode the body directly as JSON (section 6.0).
 - **CONS-HTTP-6** Current servers send no `ETag` and never return 304. Implementations MUST handle 200 for an unchanged resource and MUST detect the change by digest (section 8), not by status code.
 
 Response codes:
 
 | Status | Body | Meaning | Consumer behaviour |
 |---|---|---|---|
-| 200 | content | success | decode, store, compare digest |
+| 200 | content | success | decode (decrypting locally only if `Encrypted` and not `x-resource-decrypted: true`), store, compare digest |
 | 304 | none | not modified (only if a future server sends it) | keep current value |
-| 400 | `{"message": ...}` | empty namespace, app or name, or an invalid token | error |
-| 401 | `{"message": ...}` | missing token on a protected project, or insufficient role or access | error |
-| 403 | `{"message": ...}` | token issuer or access key rejected | error |
-| 404 | `{"message": "this resource was never deployed!"}` | no active version, or unknown resource or project | error (fallback applies, section 7) |
+| 400 | `{"message": ...}` | empty namespace, app or name (or invalid legacy token) | error |
+| 401 | `{"message": ...}` | missing, invalid, expired, or revoked token | error |
+| 403 | `{"message": ...}` | authenticated caller lacks project access or required permission (e.g. `view_encrypted` for human tokens, or app token scoped to another project) | error |
+| 404 | `{"message": "this resource was never deployed!"}` | no active version, or unknown resource | error (fallback applies, section 7) |
 | 500 | `{"message": ...}` | server error | error, retry at the next poll |
 
 - **CONS-HTTP-7** Every error body is a JSON object with a `message` string, followed by a newline. A consumer MUST NOT depend on other fields.
-- **CONS-HTTP-8** A 400 caused by an expired token is indistinguishable from a 400 for a malformed token. Consumers MUST NOT try to classify it further.
+- **CONS-HTTP-8** Consumers MUST NOT attempt to classify 400/401/403 authentication errors further; all non-200 responses follow the mode's error/stale rules (section 7).
 
 ### 5.2 Authentication
 
 - **CONS-HTTP-9** The header name is `x-token`. The value MUST be sent exactly as configured, with no prefix and no `Bearer` scheme.
-- **CONS-HTTP-10** A consumer with no token MUST still send requests. The server treats a project that does not yet exist as unauthenticated and answers 404 (see the server's `ClientCallable`), and it rejects a protected project with 401.
+- **CONS-HTTP-10** A consumer with no token MUST still send requests. Ideal v1 servers enforce authentication before any project lookup and answer 401 when `x-token` is missing, invalid, expired, or revoked.
 
 ### 5.3 Consumer report
 
@@ -226,9 +230,19 @@ Request body:
 
 ## 6. Encrypted resources
 
-### 6.1 Wire format
+### 6.0 Server-side decryption (Ideal v1, default)
 
-The body of an encrypted resource is a JSON object. Each key maps to a record:
+Ideal v1 servers never distribute master encryption keys (`AccessKey`/`SecretKey`) to consumers. Instead, secrets are sealed at rest with per-project/resource HKDF-derived keys derived from a server-only master key, and decrypted server-side over TLS for authorized callers.
+
+- **CONS-CRYPT-13** On an Ideal v1 server, a 200 response for an encrypted resource carries `x-resource-encrypted: true` and `x-resource-decrypted: true`, and its body is the decrypted plaintext JSON object (`map[string]string`).
+- **CONS-CRYPT-14** When `x-resource-decrypted: true` (case-insensitive) is present on a 200 response, the consumer MUST skip client-side envelope decryption (sections 6.1–6.3) and MUST NOT require `AccessKey` or `SecretKey` to be configured.
+- **CONS-CRYPT-15** For a `VOLUME` resource declared `Encrypted`, when `SecretKey` is empty (Ideal v1), the mounted file is already plaintext JSON and client-side envelope decryption MUST be skipped. When `SecretKey` is non-empty, legacy client-side decryption (sections 6.1–6.3) applies.
+
+### 6.1 Legacy client-side wire format
+
+Sections 6.1–6.3 define the backwards-compatible client-side envelope decryption path, used ONLY when a resource is declared `Encrypted`, `x-resource-decrypted: true` is NOT present, and legacy `AccessKey`/`SecretKey` are configured.
+
+The body of a legacy client-encrypted resource is a JSON object. Each key maps to a record:
 
 ```json
 {
@@ -341,21 +355,21 @@ The consumer fetches from the server on a timer.
 For local development. The consumer caches the server's copy on disk and lets a developer hand-edit the cache.
 
 - **CONS-DEV-1** The cache path MUST be `{home}/.sailor/cache/{ns}-{app}-{env}-{name}.json`. `{env}` is `Env`, or the empty string when unset.
-- **CONS-DEV-2** The sidecar path MUST be the cache path with `.meta.json` appended. Its content MUST be a JSON object with two fields: `version` (string) and `hash` (lowercase hex SHA-256 of the cache file's bytes at the time it was written).
+- **CONS-DEV-2** The sidecar path MUST be the cache path with `.meta.json` appended. Its content MUST be a JSON object with `version` (string), `hash` (lowercase hex SHA-256 of the cache file's bytes at the time it was written), and an optional `decrypted` boolean (set to `true` when the cached bytes were received with `x-resource-decrypted: true`; omitted or `false` otherwise).
 - **CONS-DEV-3** A cache file is **pristine** when a sidecar exists and `sha256(file bytes)` equals `hash`. Otherwise it is **locally edited**. A missing sidecar MUST count as locally edited.
 - **CONS-DEV-4** The decision table at start:
 
 | State | Server answer | Action | Log |
 |---|---|---|---|
-| no cache file | 200 | write file and sidecar, use content | `resource.loaded` |
-| no cache file | error | construction fails with `RESOURCE_NOT_LOADED` | `resource.load_failed` |
-| pristine | 304 or same digest | use cache | none |
-| pristine | 200, new digest | overwrite file and sidecar, use new content | `resource.changed` |
-| pristine | error | use cache | `resource.stale` |
-| locally edited | any | use the file as it is; never overwrite | `resource.local_override` |
+| no cache file | 200 | write file and sidecar (including `decrypted`), use content | `resource.loaded` |
+| no cache file | error | `Start` fails with `RESOURCE_NOT_LOADED` | `resource.load_failed` |
+| pristine | 304, or 200 with same `hash` and same `decrypted` | use cache (honouring sidecar `decrypted`) | none |
+| pristine | 200, new `hash` or changed `decrypted` | overwrite file and sidecar, use new content | `resource.changed` |
+| pristine | error | use cache (honouring sidecar `decrypted`) | `resource.stale` |
+| locally edited | any | use the file as it is; never overwrite (skip local decrypt if sidecar `decrypted` is true OR `SecretKey` is empty) | `resource.local_override` |
 
-- **CONS-DEV-5** Files MUST be created with mode 0644 and directories with mode 0755.
-- **CONS-DEV-6** `DEV` mode MUST watch the cache file's directory when `Watch` is true, and react to a change in the cache file by reading it as a local edit (CONS-DEV-3), which means it is used as is.
+- **CONS-DEV-5** Cache and sidecar files MUST be created with mode `0600` and the cache directory with mode `0700` (tightening pre-existing looser permissions on write). Because server-decrypted secrets are cached in plaintext on disk, group/world readability is forbidden.
+- **CONS-DEV-6** `DEV` mode MUST watch the cache file's directory when `Watch` is true, and react to a change in the cache file by reading it as a local edit (CONS-DEV-3), skipping local decryption when sidecar `decrypted` is true OR `SecretKey` is empty so developers can edit plaintext JSON secrets locally without holding encryption keys.
 - **CONS-DEV-7** DEV MUST NOT poll. The server is consulted at start only.
 
 ### 7.4 Fallback
@@ -372,7 +386,7 @@ For local development. The consumer caches the server's copy on disk and lets a 
 
 Each resource has one state record: `{value, version, digest}`.
 
-- **CONS-STATE-1** The digest is `sha256:` plus the lowercase hex SHA-256 of the bytes as received from the source (server, file or fallback), **before** decryption or decoding. This is the same value the server stores as the resource's digest for the active version.
+- **CONS-STATE-1** The digest is `sha256:` plus the lowercase hex SHA-256 of the bytes as received from the source (server, file or fallback), **before** local decryption or decoding. For Ideal v1 server-decrypted encrypted resources, the bytes received ARE the plaintext JSON, matching the plaintext digest computed by the server's consumer list endpoint.
 - **CONS-STATE-2** A change is a digest that differs from the stored digest, or the first load. Version differences alone do not count as a change.
 - **CONS-STATE-3** The stored version MUST be the last known version from the source that gave it. A source that gives no version MUST NOT clear a known version. The reference implementation clears it on VOLUME and DEV re-reads, and ports MUST NOT copy that.
 - **CONS-STATE-4** The version string is the response `ETag` verbatim when present, otherwise `x-resource-version`. For VOLUME, DEV and fallback reads, the version is unknown.
@@ -474,8 +488,11 @@ The consumer runs unattended inside other services. Its logs are often the only 
 |---|---|---|
 | `env` | string | name of the active environment |
 | `manifest.envs` | list of `{name, host}` | environments; the host of the active one is the address |
-| `tokens` | object, environment name to token | the token of the active environment is the app token |
+| `tokens` | object, environment name to token | the opaque token of the active environment |
+| `token_expiry` | object, environment name to RFC3339 timestamp | not used by the consumer (used by the CLI) |
 | `user` | string | not used by the consumer |
+
+Note: the CLI stores `~/.sailor` with mode `0700` and `~/.sailor/config` with mode `0600`.
 
 - **CONS-LOCAL-1** The file MUST be read at construction only when `UseLocalConfig` is true (CONS-CFG-5).
 - **CONS-LOCAL-2** The active environment's `host` MUST be normalised per section 3.3. Its scheme, if any, is respected.
@@ -499,8 +516,8 @@ Errors are identified by stable codes. Messages are free text; codes are part of
 | `EMPTY_RESOURCES` | construction | no resources declared |
 | `NO_CONNECTION` | construction | no connection source matched |
 | `INVALID_URI_PREFIX` | construction | URI scheme is not `sailor` |
-| `MISSING_ACCESS_KEY` | construction | URI has no access key |
-| `MISSING_SECRET_KEY` | construction | URI has no secret key |
+| `MISSING_ACCESS_KEY` | construction | URI userinfo (`@`) is present but has an empty access key |
+| `MISSING_SECRET_KEY` | construction | URI userinfo (`@`) is present but has no secret key |
 | `MISSING_PATH_COMPONENTS` | construction | URI path is not exactly namespace and app |
 | `INVALID_SCHEME` | construction | `scheme` parameter is not `http` or `https` |
 | `DUPLICATE_RESOURCE` | construction | two resources share a name |
@@ -540,12 +557,11 @@ This section lists defects in the current `sailor-go` implementation that this s
 | no `Close`, goroutines never stop | `Close` joins every goroutine | CONS-CONC-4 |
 | `os.Getenv`, `os.Hostname`, `os.UserHomeDir` called directly | injected | CONS-TEST-1 |
 
-Server-side gaps observed during the audit, which the consumer design does not depend on. They are listed for follow-up and are not assumed by any rule above:
+Server-side notes (Ideal v1):
 
-- The server sends no `ETag` and never returns 304 (CONS-HTTP-6).
-- An expired token returns 400, not 401 (CONS-HTTP-8).
-- The server does not enforce revocation of app tokens on the request path. This was not fully verified.
-- The v1 server has no admission webhook that injects `SAILOR_URI`. The v0 webhook emits a URI with no scheme, which defaults to `http` under CONS-URI-7.
+- The server still sends no `ETag` and never returns 304 (CONS-HTTP-6).
+- Ideal v1 servers use opaque SHA-256 tokens (`slr_app_...` / `slr_usr_...`), enforce immediate revocation on every request, and return `401` for missing/invalid/expired/revoked tokens and `403` for authorization failures.
+- Ideal v1 servers perform server-side decryption for encrypted resources (`x-resource-decrypted: true`) and emit credential-less `sailor://<host>/<ns>/<app>` URIs.
 
 ## 16. Conformance cases
 
@@ -618,7 +634,7 @@ Each case names the rules it exercises and the expected result. A conformant imp
 | C-41 | PULL `Once` true | exactly one request | CONS-PULL-2 |
 | C-42 | fallback returns 404 with body | `FALLBACK_FAILED`, body not stored | CONS-FB-3 |
 | C-43 | `SAILOR_FALLBACK_BASE_URL` unset | `FALLBACK_FAILED` immediately | CONS-FB-6 |
-| C-44 | DEV, cold cache, server 200 | cache and sidecar written, modes 0644 and 0755 | CONS-DEV-4, CONS-DEV-5 |
+| C-44 | DEV, cold cache, server 200 | cache and sidecar written, modes 0600 and 0700 | CONS-DEV-4, CONS-DEV-5 |
 | C-45 | DEV, pristine, server 200 new digest | cache and sidecar overwritten | CONS-DEV-4 |
 | C-46 | DEV, pristine, server unreachable | cache used, `resource.stale` | CONS-DEV-4 |
 | C-47 | DEV, cache edited by hand | file kept, `resource.local_override`, not overwritten | CONS-DEV-3, CONS-DEV-4 |
@@ -655,11 +671,22 @@ Each case names the rules it exercises and the expected result. A conformant imp
 | C-68 | every event in 11.3 emitted by the matching condition | event name, level and required fields as listed | CONS-LOG-3, CONS-LOG-4 |
 | C-69 | `Get` with wrong type | `TYPE_MISMATCH` | CONS-CONC-10 |
 
+### 16.8 Ideal v1: Credential-less URIs, server-side decryption, and hardened DEV cache
+
+| Case | Setup | Expected | Rules |
+|---|---|---|---|
+| C-70 | `sailor://host:7766/ns/app?scheme=https` (no userinfo) | parses cleanly with empty `AccessKey` and `SecretKey`, host `host:7766`, scheme `https` | CONS-URI-2, CONS-URI-4, CONS-URI-5 |
+| C-71 | PULL fetch of any resource | request includes `X-Sailor-Decrypt: server` | CONS-HTTP-18 |
+| C-72 | PULL encrypted resource with `x-resource-decrypted: true`, no `AccessKey`/`SecretKey` | plaintext JSON decoded without local decrypt; digest computed on received plaintext | CONS-HTTP-19, CONS-CRYPT-13, CONS-CRYPT-14, CONS-STATE-1 |
+| C-73 | PULL poll update with new server-decrypted secret | value updated, `resource.changed` logged, report sent | CONS-HTTP-19, CONS-STATE-2, CONS-STATE-6 |
+| C-74 | DEV cold cache for server-decrypted encrypted resource | cache dir mode `0700`, cache + sidecar mode `0600`, sidecar records `"decrypted": true` | CONS-DEV-2, CONS-DEV-5 |
+| C-75 | DEV local plaintext edit and live watch reload of encrypted resource without `AccessKey`/`SecretKey` | loads as `local_override` and hot-reloads plaintext JSON cleanly | CONS-DEV-3, CONS-DEV-4, CONS-DEV-6 |
+| C-76 | VOLUME encrypted resource with empty `SecretKey` | reads plaintext JSON directly without local decryption | CONS-CRYPT-15 |
+
 ## 17. Open items
 
-- **Remote scheme encoding.** The `scheme` query parameter is the chosen encoding. Its interaction with the v0 webhook, which emits no scheme, is covered by CONS-URI-7.
+- **Remote scheme encoding.** The `scheme` query parameter is the chosen encoding. URIs without `?scheme=` default to `http` under CONS-URI-7; production deployments SHOULD pass `?scheme=https`.
 - **Server ETag and 304.** The consumer is designed to work without them. Adding them later would let PULL skip decoding entirely and is a backend change outside this specification.
-- **Revocation.** Whether the server rejects revoked app tokens on the request path has not been verified. The consumer design does not depend on it.
 - **Heartbeat tuning.** The 10-minute interval is fixed by CONS-RPT-2. A future change must keep CONS-RPT-3 true.
 
 ## 18. Implementation notes and test mapping
@@ -714,5 +741,10 @@ Every conformance case has a test. Some cases share one test function, and two a
 | C-67 | See C-38. |
 | C-68 | `TestC68_CriticalEventsCarryFields`. It checks a sample of the events in 11.3, not all of them. |
 | C-69 | `TestC69_WrongTypeIsAnError` |
+| C-70 | `TestC70_CredentialLessURI` |
+| C-71, C-72 | `TestC71And72_PullServerDecryptedWithoutKeys` |
+| C-73 | `TestC73_PullPollUpdateServerDecrypted` |
+| C-74, C-75 | `TestC74And75_DevServerDecryptedCacheAndLocalOverride` |
+| C-76 | `TestC76_VolumePlaintextSecretWithoutSecretKey` |
 
 Tests that are not conformance cases cover failure paths and the production seams: `TestValidationErrors`, `TestPollDecodeFailureLoggedOnce`, `TestVolumeWatchUnmatchedEventRereadsAll`, `TestWatcherFailuresAreLogged`, the real filesystem, clock and fsnotify adapters, and the public constructors.
