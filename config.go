@@ -101,13 +101,17 @@ func parseURI(raw string) (connection, error) {
 		return connection{}, ErrInvalidURIPrefix
 	}
 
-	accessKey := u.User.Username()
-	if accessKey == "" {
-		return connection{}, ErrMissingAccessKey
-	}
-	secretKey, ok := u.User.Password()
-	if !ok || secretKey == "" {
-		return connection{}, ErrMissingSecretKey
+	var accessKey, secretKey string
+	if u.User != nil {
+		accessKey = u.User.Username()
+		if accessKey == "" {
+			return connection{}, ErrMissingAccessKey
+		}
+		var ok bool
+		secretKey, ok = u.User.Password()
+		if !ok || secretKey == "" {
+			return connection{}, ErrMissingSecretKey
+		}
 	}
 
 	parts := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")

@@ -71,7 +71,9 @@ func (c *Consumer) resourceURL(name string) string {
 // fetchResource performs GET for a resource. A non-empty ifNoneMatch sends a
 // conditional request (CONS-HTTP-2). The caller interprets the status.
 func (c *Consumer) fetchResource(parent context.Context, r *resource, ifNoneMatch string) (*httpResponse, error) {
-	headers := map[string]string{}
+	headers := map[string]string{
+		"X-Sailor-Decrypt": "server",
+	}
 	if ifNoneMatch != "" {
 		headers["If-None-Match"] = ifNoneMatch
 	}
@@ -80,6 +82,10 @@ func (c *Consumer) fetchResource(parent context.Context, r *resource, ifNoneMatc
 		c.checkEncryptedHeader(r, resp.header)
 	}
 	return resp, err
+}
+
+func isServerDecrypted(h http.Header) bool {
+	return strings.EqualFold(h.Get("x-resource-decrypted"), "true")
 }
 
 // checkEncryptedHeader logs, once per resource, a server answer that disagrees
