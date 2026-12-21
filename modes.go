@@ -14,8 +14,9 @@ import (
 
 // devMeta is the DEV cache sidecar (CONS-DEV-2).
 type devMeta struct {
-	Version string `json:"version"`
-	Hash    string `json:"hash"`
+	Version   string `json:"version"`
+	Hash      string `json:"hash"`
+	Decrypted bool   `json:"decrypted,omitempty"`
 }
 
 func hexSHA256(b []byte) string {
@@ -34,8 +35,12 @@ func (r *resource) versionDigest() (version, digest string) {
 // value) or resource.changed (digest differs), then reports a change
 // (CONS-STATE-5, CONS-STATE-6).
 func (c *Consumer) apply(r *resource, body []byte, version, source string, now time.Time) error {
+	return c.applyWithMode(r, body, version, source, false, now)
+}
+
+func (c *Consumer) applyWithMode(r *resource, body []byte, version, source string, decrypted bool, now time.Time) error {
 	oldVersion, oldDigest := r.versionDigest()
-	changed, err := c.storeSource(r, body, version, now)
+	changed, err := c.storeSourceWithMode(r, body, version, decrypted, now)
 	if err != nil {
 		return err
 	}
@@ -83,7 +88,7 @@ func (c *Consumer) loadVolume(ctx context.Context, r *resource, now time.Time) e
 	if err != nil {
 		return c.loadFromFallback(ctx, r, now, "volume file unreadable: "+err.Error())
 	}
-	if err := c.apply(r, data, "", "volume", now); err != nil {
+	if err := c.applyWithMode(r, data, "", "volume", c.conn.secretKey == "", now); err != nil {
 		return c.failLoad(r, err)
 	}
 	return nil
@@ -97,7 +102,7 @@ func (c *Consumer) loadPull(ctx context.Context, r *resource, now time.Time) err
 	if resp.status != 200 {
 		return c.loadFromFallback(ctx, r, now, fmt.Sprintf("HTTP %d", resp.status))
 	}
-	if err := c.apply(r, resp.body, versionOf(resp.header), "server", now); err != nil {
+	if err := c.applyWithMode(r, resp.body, versionOf(resp.header), "server", isServerDecrypted(resp.header), now); err != nil {
 		return c.failLoad(r, err)
 	}
 	return nil
@@ -143,18 +148,18 @@ func (c *Consumer) readDevMeta(cachePath string) (devMeta, bool) {
 }
 
 // writeDevCache stores upstream bytes and their sidecar (CONS-DEV-5).
-func (c *Consumer) writeDevCache(cachePath string, body []byte, version string) error {
-	if err := c.deps.fs.MkdirAll(filepath.Dir(cachePath), 0o755); err != nil {
+func (c *Consumer) writeDevCache(cachePath string, body []byte, version string, decrypted bool) error {
+	if err := c.deps.fs.MkdirAll(filepath.Dir(cachePath), 0o700); err != nil {
 		return err
 	}
-	if err := c.deps.fs.WriteFile(cachePath, body, 0o644); err != nil {
+	if err := c.deps.fs.WriteFile(cachePath, body, 0o600); err != nil {
 		return err
 	}
-	meta, err := json.Marshal(devMeta{Version: version, Hash: hexSHA256(body)})
+	meta, err := json.Marshal(devMeta{Version: version, Hash: hexSHA256(body), Decrypted: decrypted})
 	if err != nil {
 		return err
 	}
-	return c.deps.fs.WriteFile(cachePath+".meta.json", meta, 0o644)
+	return c.deps.fs.WriteFile(cachePath+".meta.json", meta, 0o600)
 }
 
 // loadDev implements the CONS-DEV-4 decision table at start.
@@ -174,26 +179,27 @@ func (c *Consumer) loadDev(ctx context.Context, r *resource, now time.Time) erro
 	meta, hasMeta := c.readDevMeta(cachePath)
 	if !hasMeta || meta.Hash != hexSHA256(cached) {
 		c.emit(opts.LevelInfo, "resource.local_override", "resource", r.name, "path", cachePath)
-		return c.apply(r, cached, "", "local_override", now)
+		return c.applyWithMode(r, cached, "", "local_override", meta.Decrypted || c.conn.secretKey == "", now)
 	}
 
 	resp, err := c.fetchResource(ctx, r, meta.Version)
 	switch {
 	case err != nil:
-		return c.devUseCached(r, cached, meta.Version, now, "transport: "+err.Error())
+		return c.devUseCached(r, cached, meta.Version, meta.Decrypted, now, "transport: "+err.Error())
 	case resp.status == 304:
-		return c.apply(r, cached, meta.Version, "cache", now)
+		return c.applyWithMode(r, cached, meta.Version, "cache", meta.Decrypted, now)
 	case resp.status == 200:
 		version := versionOf(resp.header)
-		if hexSHA256(resp.body) == meta.Hash {
-			return c.apply(r, cached, version, "cache", now)
+		decrypted := isServerDecrypted(resp.header)
+		if hexSHA256(resp.body) == meta.Hash && decrypted == meta.Decrypted {
+			return c.applyWithMode(r, cached, version, "cache", decrypted, now)
 		}
-		if err := c.writeDevCache(cachePath, resp.body, version); err != nil {
+		if err := c.writeDevCache(cachePath, resp.body, version, decrypted); err != nil {
 			return c.failLoad(r, err)
 		}
-		return c.apply(r, resp.body, version, "server", now)
+		return c.applyWithMode(r, resp.body, version, "server", decrypted, now)
 	default:
-		return c.devUseCached(r, cached, meta.Version, now, fmt.Sprintf("HTTP %d", resp.status))
+		return c.devUseCached(r, cached, meta.Version, meta.Decrypted, now, fmt.Sprintf("HTTP %d", resp.status))
 	}
 }
 
@@ -207,15 +213,16 @@ func (c *Consumer) devFetchCold(ctx context.Context, r *resource, cachePath stri
 		return c.failLoad(r, errf(CodeResourceNotLoaded, "no cache and server answered HTTP %d", resp.status))
 	}
 	version := versionOf(resp.header)
-	if err := c.writeDevCache(cachePath, resp.body, version); err != nil {
+	decrypted := isServerDecrypted(resp.header)
+	if err := c.writeDevCache(cachePath, resp.body, version, decrypted); err != nil {
 		return c.failLoad(r, err)
 	}
-	return c.apply(r, resp.body, version, "server", now)
+	return c.applyWithMode(r, resp.body, version, "server", decrypted, now)
 }
 
 // devUseCached keeps a pristine cache when the server cannot be asked (CONS-DEV-4).
-func (c *Consumer) devUseCached(r *resource, cached []byte, version string, now time.Time, cause string) error {
-	if err := c.apply(r, cached, version, "cache", now); err != nil {
+func (c *Consumer) devUseCached(r *resource, cached []byte, version string, decrypted bool, now time.Time, cause string) error {
+	if err := c.applyWithMode(r, cached, version, "cache", decrypted, now); err != nil {
 		return c.failLoad(r, err)
 	}
 	c.markStale(r, cause)
@@ -245,7 +252,7 @@ func (c *Consumer) pollOnce(r *resource) {
 	}
 	switch resp.status {
 	case 200:
-		if err := c.apply(r, resp.body, versionOf(resp.header), "server", now); err != nil {
+		if err := c.applyWithMode(r, resp.body, versionOf(resp.header), "server", isServerDecrypted(resp.header), now); err != nil {
 			c.noteDecodeFailure(r, resp.body, err)
 			c.markStale(r, "decode: "+err.Error())
 			return
@@ -283,7 +290,7 @@ func (c *Consumer) reread(r *resource) {
 			c.markStale(r, "read: "+err.Error())
 			return
 		}
-		if err := c.apply(r, data, "", "volume", now); err != nil {
+		if err := c.applyWithMode(r, data, "", "volume", c.conn.secretKey == "", now); err != nil {
 			c.noteDecodeFailure(r, data, err)
 			c.markStale(r, "decode: "+err.Error())
 			return
@@ -299,7 +306,7 @@ func (c *Consumer) reread(r *resource) {
 		if !hasMeta || meta.Hash != hexSHA256(data) {
 			c.emit(opts.LevelInfo, "resource.local_override", "resource", r.name, "path", r.cachePath)
 		}
-		if err := c.apply(r, data, "", "cache", now); err != nil {
+		if err := c.applyWithMode(r, data, "", "cache", meta.Decrypted || c.conn.secretKey == "", now); err != nil {
 			c.noteDecodeFailure(r, data, err)
 			c.markStale(r, "decode: "+err.Error())
 			return

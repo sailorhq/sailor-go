@@ -61,10 +61,14 @@ func digestOf(b []byte) string {
 // whether the digest of the bytes as received differs from the stored one.
 // On any error the previous state is untouched.
 func (c *Consumer) storeSource(r *resource, src []byte, version string, now time.Time) (bool, error) {
+	return c.storeSourceWithMode(r, src, version, false, now)
+}
+
+func (c *Consumer) storeSourceWithMode(r *resource, src []byte, version string, decrypted bool, now time.Time) (bool, error) {
 	digest := digestOf(src)
 
 	plain := src
-	if r.encrypted {
+	if r.encrypted && !decrypted {
 		var err error
 		plain, err = decryptResource(src, c.conn.accessKey, c.conn.secretKey)
 		if err != nil {
